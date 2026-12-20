@@ -28,6 +28,8 @@ const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
 
 let sfAccessToken = null;
 let tokenRefreshPromise = null;
+let cachedObjects = null;
+let cachedObjectsAt = 0;
 
 function assertSfConfig() {
   if (!SF_INSTANCE_URL || !SF_CLIENT_ID || !SF_CLIENT_SECRET) {
@@ -44,8 +46,7 @@ async function fetchClientCredentialsToken() {
     client_secret: SF_CLIENT_SECRET
   });
 
-  const tokenUrl = `${SF_INSTANCE_URL}/services/oauth2/token`;
-  const res = await fetch(tokenUrl, {
+  const res = await fetch(`${SF_INSTANCE_URL}/services/oauth2/token`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: params.toString()
@@ -56,13 +57,7 @@ async function fetchClientCredentialsToken() {
     throw new Error(`Salesforce token error (${res.status}): ${rawText}`);
   }
 
-  let data;
-  try {
-    data = JSON.parse(rawText);
-  } catch {
-    throw new Error(`Salesforce token response was not JSON: ${rawText}`);
-  }
-
+  const data = JSON.parse(rawText);
   if (!data.access_token) {
     throw new Error(`Salesforce token response missing access_token: ${rawText}`);
   }
@@ -113,10 +108,7 @@ async function callApexRest(path, options = {}, retried = false) {
     throw err;
   }
 
-  if (!rawText) {
-    return {};
-  }
-
+  if (!rawText) return {};
   try {
     return JSON.parse(rawText);
   } catch {
@@ -124,7 +116,26 @@ async function callApexRest(path, options = {}, retried = false) {
   }
 }
 
-async function planSalesforceRequest(prompt) {
+async function getOrgObjects() {
+  const now = Date.now();
+  if (cachedObjects && now - cachedObjectsAt < 15 * 60 * 1000) {
+    return cachedObjects;
+  }
+  const resp = await callApexRest(SF_APEX_PATH, {
+    method: 'POST',
+    body: JSON.stringify({ action: 'list_objects' })
+  });
+  cachedObjects = Array.isArray(resp.objects) ? resp.objects : [];
+  cachedObjectsAt = now;
+  return cachedObjects;
+}
+
+async function planSalesforceQuery(prompt, objects) {
+  const compactCatalog = objects
+    .slice(0, 250)
+    .map((o) => `${o.apiName} (${o.label})`)
+    .join(', ');
+
   const response = await ai.models.generateContent({
     model: GEMINI_MODEL,
     contents: [
@@ -133,8 +144,13 @@ async function planSalesforceRequest(prompt) {
         parts: [
           {
             text:
-              'Convert this user request into a JSON object with {"action":"count_accounts"|"query_accounts","limit":number}. ' +
-              'Return ONLY valid JSON.\nRequest: ' +
+              'Map the user request to a Salesforce query JSON plan using ONLY objects from this catalog:\n' +
+              compactCatalog +
+              '\nReturn ONLY valid JSON with shape:\n' +
+              '{"action":"list_objects"|"count"|"query","sobjectApiName":"Account","fields":["Id","Name"],' +
+              '"filters":[{"field":"Industry","op":"=","value":"Technology"}],"orderByField":"CreatedDate","orderByDir":"DESC","limitRows":20}\n' +
+              'Allowed ops: =, !=, <, <=, >, >=, LIKE, IN. For date filters you may use SOQL literals like THIS_MONTH or LAST_N_DAYS:30.\n' +
+              'User request: ' +
               prompt
           }
         ]
@@ -142,11 +158,16 @@ async function planSalesforceRequest(prompt) {
     ]
   });
 
-  const text = (response.text || '').trim().replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+  const cleaned = (response.text || '')
+    .trim()
+    .replace(/^```json\s*/i, '')
+    .replace(/```$/i, '')
+    .trim();
+
   try {
-    return JSON.parse(text);
+    return JSON.parse(cleaned);
   } catch {
-    return { action: 'count_accounts', limit: 10 };
+    return { action: 'count', sobjectApiName: 'Account' };
   }
 }
 
@@ -157,7 +178,9 @@ async function handleChat(req, res) {
       return res.status(400).json({ error: 'message is required' });
     }
 
-    const plan = await planSalesforceRequest(message);
+    const objects = await getOrgObjects();
+    const plan = await planSalesforceQuery(message, objects);
+
     const sfResult = await callApexRest(SF_APEX_PATH, {
       method: 'POST',
       body: JSON.stringify(plan)
@@ -165,11 +188,14 @@ async function handleChat(req, res) {
 
     const summaryRes = await ai.models.generateContent({
       model: GEMINI_MODEL,
-      contents: `User asked: "${message}". Salesforce returned: ${JSON.stringify(sfResult)}. Answer concisely.`
+      contents:
+        `User asked: "${message}". Plan used: ${JSON.stringify(plan)}. ` +
+        `Salesforce returned: ${JSON.stringify(sfResult).slice(0, 12000)}. Answer clearly and concisely.`
     });
 
     return res.json({
       reply: summaryRes.text || JSON.stringify(sfResult),
+      plan,
       data: sfResult
     });
   } catch (err) {
@@ -182,7 +208,12 @@ async function handleChat(req, res) {
 }
 
 app.get('/health', (_req, res) => {
-  res.json({ ok: true, model: GEMINI_MODEL, hasToken: Boolean(sfAccessToken) });
+  res.json({
+    ok: true,
+    model: GEMINI_MODEL,
+    hasToken: Boolean(sfAccessToken),
+    cachedObjectCount: cachedObjects ? cachedObjects.length : 0
+  });
 });
 
 app.post('/api/chat', handleChat);
