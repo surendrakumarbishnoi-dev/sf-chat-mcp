@@ -150,11 +150,7 @@ async function planSalesforceRequest(prompt) {
   }
 }
 
-app.get('/health', (_req, res) => {
-  res.json({ ok: true, model: GEMINI_MODEL, hasToken: Boolean(sfAccessToken) });
-});
-
-app.post('/chat', async (req, res) => {
+async function handleChat(req, res) {
   try {
     const message = (req.body?.message || req.body?.prompt || '').trim();
     if (!message) {
@@ -183,7 +179,14 @@ app.post('/chat', async (req, res) => {
       details: err.rawBody || null
     });
   }
+}
+
+app.get('/health', (_req, res) => {
+  res.json({ ok: true, model: GEMINI_MODEL, hasToken: Boolean(sfAccessToken) });
 });
+
+app.post('/api/chat', handleChat);
+app.post('/chat', handleChat);
 
 app.listen(PORT, () => {
   console.log(`Gemini + MCP Salesforce chat server running on port ${PORT}`);
