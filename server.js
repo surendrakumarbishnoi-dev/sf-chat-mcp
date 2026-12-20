@@ -4,6 +4,19 @@ import { GoogleGenAI } from '@google/genai';
 const app = express();
 app.use(express.json({ limit: '1mb' }));
 
+app.use((req, res, next) => {
+  const origin = req.headers.origin || '*';
+  res.setHeader('Access-Control-Allow-Origin', origin);
+  res.setHeader('Vary', 'Origin');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(204);
+  }
+  next();
+});
+
 const PORT = process.env.PORT || 10000;
 const SF_INSTANCE_URL = (process.env.SF_INSTANCE_URL || '').replace(/\/+$/, '');
 const SF_CLIENT_ID = process.env.SF_CLIENT_ID || '';
