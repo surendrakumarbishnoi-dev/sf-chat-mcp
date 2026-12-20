@@ -171,6 +171,22 @@ async function planSalesforceQuery(prompt, objects) {
   }
 }
 
+function normalizeRecords(records) {
+  if (!Array.isArray(records)) return [];
+  return records.map((row) => {
+    if (Array.isArray(row?.values)) {
+      const obj = {};
+      for (const item of row.values) {
+        if (item && item.field) {
+          obj[item.field] = item.value;
+        }
+      }
+      return obj;
+    }
+    return row;
+  });
+}
+
 async function handleChat(req, res) {
   try {
     const message = (req.body?.message || req.body?.prompt || '').trim();
@@ -186,17 +202,22 @@ async function handleChat(req, res) {
       body: JSON.stringify(plan)
     });
 
+    const normalizedData = {
+      ...sfResult,
+      records: normalizeRecords(sfResult?.records)
+    };
+
     const summaryRes = await ai.models.generateContent({
       model: GEMINI_MODEL,
       contents:
         `User asked: "${message}". Plan used: ${JSON.stringify(plan)}. ` +
-        `Salesforce returned: ${JSON.stringify(sfResult).slice(0, 12000)}. Answer clearly and concisely.`
+        `Salesforce returned: ${JSON.stringify(normalizedData).slice(0, 12000)}. Answer clearly and concisely.`
     });
 
     return res.json({
-      reply: summaryRes.text || JSON.stringify(sfResult),
+      reply: summaryRes.text || JSON.stringify(normalizedData),
       plan,
-      data: sfResult
+      data: normalizedData
     });
   } catch (err) {
     console.error('Chat error:', err.message);
