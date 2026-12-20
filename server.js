@@ -1,219 +1,177 @@
-import "dotenv/config";
-import express from "express";
-import cors from "cors";
-import { z } from "zod";
-import { GoogleGenAI, Type } from "@google/genai";
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import express from 'express';
+import { GoogleGenAI } from '@google/genai';
 
 const app = express();
-app.use(express.json());
-app.use(cors({ origin: true }));
+app.use(express.json({ limit: '1mb' }));
+
+const PORT = process.env.PORT || 10000;
+const SF_INSTANCE_URL = (process.env.SF_INSTANCE_URL || '').replace(/\/+$/, '');
+const SF_CLIENT_ID = process.env.SF_CLIENT_ID || '';
+const SF_CLIENT_SECRET = process.env.SF_CLIENT_SECRET || '';
+const SF_APEX_PATH = process.env.SF_APEX_PATH || '/services/apexrest/mcp/query/';
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
 
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-const modelName = process.env.GEMINI_MODEL || "gemini-2.5-flash";
 
-function createSalesforceMcpServer() {
-  const mcpServer = new McpServer({
-    name: "salesforce-apex-mcp",
-    version: "1.0.0",
+let sfAccessToken = null;
+let tokenRefreshPromise = null;
+
+function assertSfConfig() {
+  if (!SF_INSTANCE_URL || !SF_CLIENT_ID || !SF_CLIENT_SECRET) {
+    throw new Error('Missing SF_INSTANCE_URL, SF_CLIENT_ID, or SF_CLIENT_SECRET in environment.');
+  }
+}
+
+async function fetchClientCredentialsToken() {
+  assertSfConfig();
+
+  const params = new URLSearchParams({
+    grant_type: 'client_credentials',
+    client_id: SF_CLIENT_ID,
+    client_secret: SF_CLIENT_SECRET
   });
 
-  mcpServer.tool(
-    "sf_count_and_query_records",
-    "Count and list Salesforce records using a structured query (no raw SOQL).",
-    {
-      objectApiName: z.enum(["Opportunity", "Account", "Contact", "Lead", "Case"]),
-      fields: z.array(z.string()).min(1).max(10),
-      filters: z
-        .array(
-          z.object({
-            field: z.string(),
-            operator: z.enum(["=", "!=", ">", ">=", "<", "<=", "IN", "LIKE"]),
-            value: z.union([z.string(), z.number(), z.boolean(), z.array(z.any())]),
-          })
-        )
-        .optional(),
-      logic: z.enum(["AND", "OR"]).optional(),
-      orderBy: z
-        .object({
-          field: z.string(),
-          direction: z.enum(["ASC", "DESC"]),
-        })
-        .optional(),
-      limit: z.number().int().min(1).max(50).optional(),
-    },
-    async (args) => {
-      const sfUrl = `${process.env.SF_INSTANCE_URL}/services/apexrest/mcp/query`;
+  const tokenUrl = `${SF_INSTANCE_URL}/services/oauth2/token`;
+  const res = await fetch(tokenUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: params.toString()
+  });
 
-      const sfRes = await fetch(sfUrl, {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${process.env.SF_ACCESS_TOKEN}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(args),
-      });
-
-      const data = await sfRes.json();
-
-      if (!sfRes.ok) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: `Apex error: ${data.error || sfRes.status}` }],
-        };
-      }
-
-      return {
-        content: [{ type: "text", text: JSON.stringify(data) }],
-      };
-    }
-  );
-
-  return mcpServer;
-}
-
-async function getMcpClient() {
-  const server = createSalesforceMcpServer();
-  const client = new Client({ name: "home-page-chat-client", version: "1.0.0" });
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-
-  await server.connect(serverTransport);
-  await client.connect(clientTransport);
-
-  return client;
-}
-
-function mapJsonSchemaToGemini(schema) {
-  if (!schema || typeof schema !== "object") return undefined;
-
-  if (Array.isArray(schema.anyOf)) {
-    const nonNull = schema.anyOf.find((s) => s.type !== "null") || schema.anyOf[0];
-    return mapJsonSchemaToGemini(nonNull);
+  const rawText = await res.text();
+  if (!res.ok) {
+    throw new Error(`Salesforce token error (${res.status}): ${rawText}`);
   }
 
-  const out = { description: schema.description };
-
-  switch (schema.type) {
-    case "object":
-      out.type = Type.OBJECT;
-      if (schema.properties) {
-        out.properties = {};
-        for (const [key, val] of Object.entries(schema.properties)) {
-          out.properties[key] = mapJsonSchemaToGemini(val);
-        }
-      }
-      if (Array.isArray(schema.required)) {
-        out.required = schema.required;
-      }
-      break;
-    case "array":
-      out.type = Type.ARRAY;
-      if (schema.items) {
-        out.items = mapJsonSchemaToGemini(schema.items);
-      }
-      break;
-    case "integer":
-      out.type = Type.INTEGER;
-      break;
-    case "number":
-      out.type = Type.NUMBER;
-      break;
-    case "boolean":
-      out.type = Type.BOOLEAN;
-      break;
-    default:
-      out.type = Type.STRING;
-      if (Array.isArray(schema.enum)) {
-        out.enum = schema.enum;
-      }
-      break;
-  }
-
-  return out;
-}
-
-function buildGeminiDeclarations(mcpTools) {
-  return [
-    {
-      functionDeclarations: mcpTools.tools.map((t) => ({
-        name: t.name,
-        description: t.description,
-        parameters: mapJsonSchemaToGemini(t.inputSchema),
-      })),
-    },
-  ];
-}
-
-app.post("/api/chat", async (req, res) => {
+  let data;
   try {
-    const { message } = req.body;
-    if (!message || typeof message !== "string") {
-      return res.status(400).json({ error: "Missing 'message' string." });
+    data = JSON.parse(rawText);
+  } catch {
+    throw new Error(`Salesforce token response was not JSON: ${rawText}`);
+  }
+
+  if (!data.access_token) {
+    throw new Error(`Salesforce token response missing access_token: ${rawText}`);
+  }
+
+  sfAccessToken = data.access_token;
+  return sfAccessToken;
+}
+
+async function getAccessToken(forceRefresh = false) {
+  if (!forceRefresh && sfAccessToken) {
+    return sfAccessToken;
+  }
+  if (!tokenRefreshPromise) {
+    tokenRefreshPromise = fetchClientCredentialsToken().finally(() => {
+      tokenRefreshPromise = null;
+    });
+  }
+  return tokenRefreshPromise;
+}
+
+async function callApexRest(path, options = {}, retried = false) {
+  assertSfConfig();
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  const url = `${SF_INSTANCE_URL}${normalizedPath}`;
+
+  const token = await getAccessToken(false);
+  const res = await fetch(url, {
+    ...options,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+      ...(options.headers || {})
+    }
+  });
+
+  const rawText = await res.text();
+
+  if (res.status === 401 && !retried) {
+    sfAccessToken = null;
+    await getAccessToken(true);
+    return callApexRest(normalizedPath, options, true);
+  }
+
+  if (!res.ok) {
+    const err = new Error(`Salesforce ${res.status}: ${rawText}`);
+    err.status = res.status;
+    err.rawBody = rawText;
+    throw err;
+  }
+
+  if (!rawText) {
+    return {};
+  }
+
+  try {
+    return JSON.parse(rawText);
+  } catch {
+    return { raw: rawText };
+  }
+}
+
+async function planSalesforceRequest(prompt) {
+  const response = await ai.models.generateContent({
+    model: GEMINI_MODEL,
+    contents: [
+      {
+        role: 'user',
+        parts: [
+          {
+            text:
+              'Convert this user request into a JSON object with {"action":"count_accounts"|"query_accounts","limit":number}. ' +
+              'Return ONLY valid JSON.\nRequest: ' +
+              prompt
+          }
+        ]
+      }
+    ]
+  });
+
+  const text = (response.text || '').trim().replace(/^```json\s*/i, '').replace(/```$/i, '').trim();
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { action: 'count_accounts', limit: 10 };
+  }
+}
+
+app.get('/health', (_req, res) => {
+  res.json({ ok: true, model: GEMINI_MODEL, hasToken: Boolean(sfAccessToken) });
+});
+
+app.post('/chat', async (req, res) => {
+  try {
+    const message = (req.body?.message || req.body?.prompt || '').trim();
+    if (!message) {
+      return res.status(400).json({ error: 'message is required' });
     }
 
-    const mcpClient = await getMcpClient();
-    const mcpTools = await mcpClient.listTools();
-    const geminiTools = buildGeminiDeclarations(mcpTools);
-
-    const systemInstruction =
-      "You are a Salesforce assistant. Use sf_count_and_query_records to answer record count and list questions. Always state the exact totalCount first, then list the returned records clearly.";
-
-    const contents = [{ role: "user", parts: [{ text: message }] }];
-
-    const firstResponse = await ai.models.generateContent({
-      model: modelName,
-      contents,
-      config: {
-        systemInstruction,
-        tools: geminiTools,
-      },
+    const plan = await planSalesforceRequest(message);
+    const sfResult = await callApexRest(SF_APEX_PATH, {
+      method: 'POST',
+      body: JSON.stringify(plan)
     });
 
-    const functionCalls = firstResponse.functionCalls || [];
+    const summaryRes = await ai.models.generateContent({
+      model: GEMINI_MODEL,
+      contents: `User asked: "${message}". Salesforce returned: ${JSON.stringify(sfResult)}. Answer concisely.`
+    });
 
-    if (functionCalls.length > 0) {
-      contents.push(firstResponse.candidates[0].content);
-
-      const responseParts = [];
-      for (const call of functionCalls) {
-        const toolResult = await mcpClient.callTool({
-          name: call.name,
-          arguments: call.args || {},
-        });
-
-        const toolText = toolResult.content?.map((c) => c.text).join("\n") || "{}";
-
-        responseParts.push({
-          functionResponse: {
-            name: call.name,
-            response: { output: JSON.parse(toolText) },
-          },
-        });
-      }
-
-      contents.push({ role: "user", parts: responseParts });
-
-      const finalResponse = await ai.models.generateContent({
-        model: modelName,
-        contents,
-        config: {
-          systemInstruction,
-          tools: geminiTools,
-        },
-      });
-
-      return res.json({ reply: finalResponse.text });
-    }
-
-    return res.json({ reply: firstResponse.text });
+    return res.json({
+      reply: summaryRes.text || JSON.stringify(sfResult),
+      data: sfResult
+    });
   } catch (err) {
-    console.error(err);
-    return res.status(500).json({ error: err.message });
+    console.error('Chat error:', err.message);
+    return res.status(err.status === 401 ? 401 : 500).json({
+      error: err.message,
+      details: err.rawBody || null
+    });
   }
 });
 
-app.listen(process.env.PORT || 3001, () => {
-  console.log(`Gemini + MCP Salesforce chat server running on port ${process.env.PORT || 3001}`);
+app.listen(PORT, () => {
+  console.log(`Gemini + MCP Salesforce chat server running on port ${PORT}`);
 });
