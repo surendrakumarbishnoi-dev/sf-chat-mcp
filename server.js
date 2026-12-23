@@ -220,7 +220,9 @@ function getLocalCalendarParts(timeZone, date = new Date()) {
 function localMidnightToUtcIso(year, month, day, timeZone) {
   const utcGuess = new Date(Date.UTC(year, month - 1, day, 0, 0, 0));
   const offsetMinutes = getTimezoneOffsetMinutes(timeZone, utcGuess);
-  return new Date(utcGuess.getTime() - offsetMinutes * 60 * 1000).toISOString();
+  const adjusted = new Date(utcGuess.getTime() - offsetMinutes * 60 * 1000);
+  const offsetAfter = getTimezoneOffsetMinutes(timeZone, adjusted);
+  return new Date(utcGuess.getTime() - offsetAfter * 60 * 1000).toISOString();
 }
 
 function addDaysToParts(year, month, day, deltaDays) {
@@ -238,43 +240,57 @@ function buildDateRangeFilters(field, kind, timeZone) {
   if (kind === 'today') {
     const start = addDaysToParts(today.year, today.month, today.day, 0);
     const end = addDaysToParts(today.year, today.month, today.day, 1);
+    const startIso = localMidnightToUtcIso(start.year, start.month, start.day, timeZone);
+    const endIso = localMidnightToUtcIso(end.year, end.month, end.day, timeZone);
+    console.log('today bounds:', { timeZone, startIso, endIso });
     return [
-      { field, op: '>=', value: localMidnightToUtcIso(start.year, start.month, start.day, timeZone), isDateTime: true },
-      { field, op: '<', value: localMidnightToUtcIso(end.year, end.month, end.day, timeZone), isDateTime: true }
+      { field, op: '>=', value: startIso, isDateTime: true },
+      { field, op: '<', value: endIso, isDateTime: true }
     ];
   }
 
   if (kind === 'yesterday') {
     const start = addDaysToParts(today.year, today.month, today.day, -1);
     const end = addDaysToParts(today.year, today.month, today.day, 0);
+    const startIso = localMidnightToUtcIso(start.year, start.month, start.day, timeZone);
+    const endIso = localMidnightToUtcIso(end.year, end.month, end.day, timeZone);
+    console.log('yesterday bounds:', { timeZone, startIso, endIso });
     return [
-      { field, op: '>=', value: localMidnightToUtcIso(start.year, start.month, start.day, timeZone), isDateTime: true },
-      { field, op: '<', value: localMidnightToUtcIso(end.year, end.month, end.day, timeZone), isDateTime: true }
+      { field, op: '>=', value: startIso, isDateTime: true },
+      { field, op: '<', value: endIso, isDateTime: true }
     ];
   }
 
   if (kind === 'day_before_yesterday') {
     const start = addDaysToParts(today.year, today.month, today.day, -2);
     const end = addDaysToParts(today.year, today.month, today.day, -1);
+    const startIso = localMidnightToUtcIso(start.year, start.month, start.day, timeZone);
+    const endIso = localMidnightToUtcIso(end.year, end.month, end.day, timeZone);
+    console.log('day_before_yesterday bounds:', { timeZone, startIso, endIso });
     return [
-      { field, op: '>=', value: localMidnightToUtcIso(start.year, start.month, start.day, timeZone), isDateTime: true },
-      { field, op: '<', value: localMidnightToUtcIso(end.year, end.month, end.day, timeZone), isDateTime: true }
+      { field, op: '>=', value: startIso, isDateTime: true },
+      { field, op: '<', value: endIso, isDateTime: true }
     ];
   }
 
   if (kind === 'before_yesterday') {
     const end = addDaysToParts(today.year, today.month, today.day, -1);
+    const endIso = localMidnightToUtcIso(end.year, end.month, end.day, timeZone);
+    console.log('before_yesterday bounds:', { timeZone, endIso });
     return [
-      { field, op: '<', value: localMidnightToUtcIso(end.year, end.month, end.day, timeZone), isDateTime: true }
+      { field, op: '<', value: endIso, isDateTime: true }
     ];
   }
 
   if (kind === 'this_week') {
     const start = addDaysToParts(today.year, today.month, today.day, -today.weekday);
     const end = addDaysToParts(today.year, today.month, today.day, 7 - today.weekday);
+    const startIso = localMidnightToUtcIso(start.year, start.month, start.day, timeZone);
+    const endIso = localMidnightToUtcIso(end.year, end.month, end.day, timeZone);
+    console.log('this_week bounds:', { timeZone, startIso, endIso });
     return [
-      { field, op: '>=', value: localMidnightToUtcIso(start.year, start.month, start.day, timeZone), isDateTime: true },
-      { field, op: '<', value: localMidnightToUtcIso(end.year, end.month, end.day, timeZone), isDateTime: true }
+      { field, op: '>=', value: startIso, isDateTime: true },
+      { field, op: '<', value: endIso, isDateTime: true }
     ];
   }
 
@@ -415,6 +431,10 @@ function normalizeRecords(records) {
   });
 }
 
+function toPlainTextReply(text) {
+  return (text || '').replace(/\*\*/g, '').trim();
+}
+
 async function handleChat(req, res) {
   try {
     const message = (
@@ -439,10 +459,10 @@ async function handleChat(req, res) {
       });
       const generalRes = await ai.models.generateContent({
         model: GEMINI_MODEL,
-        contents: `Current date (${orgTimeZone}): ${nowLocal}. Answer concisely: ${message}`
+        contents: `Current date (${orgTimeZone}): ${nowLocal}. Answer concisely in plain text without markdown asterisks: ${message}`
       });
       return res.json({
-        reply: generalRes.text || nowLocal,
+        reply: toPlainTextReply(generalRes.text) || nowLocal,
         plan: null,
         data: null
       });
@@ -467,11 +487,12 @@ async function handleChat(req, res) {
       model: GEMINI_MODEL,
       contents:
         `User asked: "${message}". Org timezone: ${orgTimeZone}. Plan used: ${JSON.stringify(plan)}. ` +
-        `Salesforce returned: ${JSON.stringify(normalizedData).slice(0, 12000)}. Answer clearly and concisely.`
+        `Salesforce returned: ${JSON.stringify(normalizedData).slice(0, 12000)}. ` +
+        'Answer clearly and concisely in plain text without markdown asterisks.'
     });
 
     return res.json({
-      reply: summaryRes.text || JSON.stringify(normalizedData),
+      reply: toPlainTextReply(summaryRes.text) || JSON.stringify(normalizedData),
       plan,
       data: normalizedData
     });
