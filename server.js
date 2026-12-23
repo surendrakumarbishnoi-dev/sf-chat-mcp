@@ -189,7 +189,12 @@ function normalizeRecords(records) {
 
 async function handleChat(req, res) {
   try {
-    const message = (req.body?.message || req.body?.prompt || '').trim();
+    const message = (
+      req.body?.message ||
+      req.body?.prompt ||
+      req.body?.question ||
+      ''
+    ).trim();
     if (!message) {
       return res.status(400).json({ error: 'message is required' });
     }
