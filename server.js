@@ -147,9 +147,13 @@ async function planSalesforceQuery(prompt, objects) {
               'Map the user request to a Salesforce query JSON plan using ONLY objects from this catalog:\n' +
               compactCatalog +
               '\nReturn ONLY valid JSON with shape:\n' +
-              '{"action":"list_objects"|"count"|"query","sobjectApiName":"Account","fields":["Id","Name"],' +
-              '"filters":[{"field":"Industry","op":"=","value":"Technology"}],"orderByField":"CreatedDate","orderByDir":"DESC","limitRows":20}\n' +
-              'Allowed ops: =, !=, <, <=, >, >=, LIKE, IN. For date filters you may use SOQL literals like THIS_MONTH or LAST_N_DAYS:30.\n' +
+              '{"action":"list_objects"|"count"|"query","sobjectApiName":"Contact","fields":["Id","Name","CreatedDate"],' +
+              '"filters":[{"field":"CreatedDate","op":"=","value":"YESTERDAY"}],"orderByField":"CreatedDate","orderByDir":"DESC","limitRows":20}\n' +
+              'Allowed ops: =, !=, <, <=, >, >=, LIKE, IN.\n' +
+              'CRITICAL SOQL rules for DateTime fields (CreatedDate, LastModifiedDate):\n' +
+              '- NEVER use quoted date strings or ISO timestamps with quotes.\n' +
+              '- For "yesterday", use literal "YESTERDAY" (unquoted in SOQL).\n' +
+              '- For ranges, use SOQL literals like TODAY, THIS_MONTH, LAST_N_DAYS:30.\n' +
               'User request: ' +
               prompt
           }
@@ -164,11 +168,43 @@ async function planSalesforceQuery(prompt, objects) {
     .replace(/```$/i, '')
     .trim();
 
+  let plan;
   try {
-    return JSON.parse(cleaned);
+    plan = JSON.parse(cleaned);
   } catch {
-    return { action: 'count', sobjectApiName: 'Account' };
+    return { action: 'count', sobjectApiName: 'Contact' };
   }
+
+  const dateLiterals = new Set([
+    'YESTERDAY',
+    'TODAY',
+    'TOMORROW',
+    'LAST_WEEK',
+    'THIS_WEEK',
+    'NEXT_WEEK',
+    'LAST_MONTH',
+    'THIS_MONTH',
+    'NEXT_MONTH',
+    'LAST_90_DAYS',
+    'NEXT_90_DAYS'
+  ]);
+
+  if (Array.isArray(plan.filters)) {
+    plan.filters = plan.filters.map((f) => {
+      if (!f || typeof f.value !== 'string') return f;
+      const unquoted = f.value.trim().replace(/^'+|'+$/g, '');
+      const upper = unquoted.toUpperCase();
+      const isLiteral =
+        dateLiterals.has(upper) || /^(LAST|NEXT)_N_(DAYS|WEEKS|MONTHS):\d+$/.test(upper);
+
+      if (isLiteral) {
+        return { ...f, value: upper, isDateLiteral: true };
+      }
+      return { ...f, value: unquoted };
+    });
+  }
+
+  return plan;
 }
 
 function normalizeRecords(records) {
